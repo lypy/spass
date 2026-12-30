@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+STORE="${SOPS_STORE_DIR:-/var/lib/spass/store}"
+REAL_SOPS="${SPASS_REAL_SOPS_BIN:-/usr/bin/sops}"
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+resolve_default_age_recipient() {
+  if [[ -n "${SPASS_DEFAULT_AGE_RECIPIENT:-}" ]]; then
+    printf '%s' "$SPASS_DEFAULT_AGE_RECIPIENT"
+    return 0
+  fi
+  local recipient_file="${SPASS_AGE_RECIPIENT_FILE:-/etc/spass/expected-age-pubkey}"
+  if [[ -f "$recipient_file" ]]; then
+    local line=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      if [[ -n "$line" ]]; then
+        printf '%s' "$line"
+        return 0
+      fi
+    done < "$recipient_file"
+  fi
+  return 0
+}
+
+check_sneaky_path() {
+  local p="$1"
+  if [[ -z "$p" || "$p" == /* || "$p" == .. || "$p" == ../* || "$p" == */../* || "$p" == */.. || "$p" == .* || "$p" == */.* ]]; then
+    die "invalid store path: $p"
+  fi
+}
+
+readonly IMPORT_JQ_FILTER='
+  sub("\r?\n$"; "")
+  | split("\n")
+  | map(sub("\r$"; ""))
+  | { password: (.[0] // ""), username: "", url: "" } as $init
+  | (.[1:] // [])
+  | reduce .[] as $line (
+      { doc: $init, notes: [] };
+      if ($line | startswith("otpauth://")) and ((.doc | has("otpauth")) | not) then
+        .doc.otpauth = $line
+      elif ($line | test("^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]+.+$")) then
+        ($line | capture("^(?<k>[A-Za-z][A-Za-z0-9_-]{0,31}):[ \t]+(?<v>.+)$")) as $m
+        | ($m.k | ascii_downcase | if . == "login" or . == "user" then "username" else . end) as $key
+        | if ($key == "password" or $key == "sops" or $key == "notes" or $key == "note") then
+            .notes += [$line]
+          elif ($key == "username" or $key == "url") and (.doc[$key] == "") then
+            .doc[$key] = $m.v
+          elif ((.doc | has($key)) | not) then
+            .doc[$key] = $m.v
+          else
+            .notes += [$line]
+          end
+      else
+        .notes += [$line]
+      end
+    )
+  | (.notes | join("\n") | sub("^\n+"; "") | sub("\n+$"; "")) as $clean_notes
+  | if ($clean_notes | length) > 0 then .doc + { notes: $clean_notes } else .doc end
+'
+
+if [[ "${1:-}" == "--commit" ]]; then
+  count="${2:-0}"
+  mkdir -p "$STORE"
+  if [[ ! -d "${STORE}/.git" ]]; then
+    git -C "$STORE" init -q
+    printf '*.yaml diff=sopsdiffer\n' > "${STORE}/.gitattributes"
+    git -C "$STORE" config diff.sopsdiffer.textconv "${SPASS_SOPS_BIN:-/usr/local/libexec/lypy-spass-sops} decrypt"
+  fi
+  if ! git -C "$STORE" config user.name >/dev/null 2>&1; then
+    git -C "$STORE" config user.name "${SPASS_GIT_NAME:-spass}"
+  fi
+  if ! git -C "$STORE" config user.email >/dev/null 2>&1; then
+    git -C "$STORE" config user.email "${SPASS_GIT_EMAIL:-spass@localhost}"
+  fi
+  git -C "$STORE" add -A .
+  if ! git -C "$STORE" diff --cached --quiet; then
+    git -C "$STORE" commit -q -m "Import ${count} entries from password-store."
+  fi
+  printf 'COMMITTED\n'
+  exit 0
+fi
+
+FORCE=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f|--force) FORCE=1; shift ;;
+    --) shift; break ;;
+    -*) die "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+
+[[ $# -eq 1 ]] || die "Usage: spass-import-recv [-f|--force] <entry-path>"
+
+path="${1%/}"
+path="${path%.yaml}"
+check_sneaky_path "$path"
+
+mkdir -p "$STORE"
+if [[ ! -f "${STORE}/.sops.yaml" ]]; then
+  default_recipient="$(resolve_default_age_recipient)"
+  [[ -n "$default_recipient" ]] || die "${STORE}/.sops.yaml does not exist; initialise the store with spass init <age-recipient...> first."
+  cat > "${STORE}/.sops.yaml" <<EOF
+creation_rules:
+  - path_regex: '\.yaml$'
+    age: '${default_recipient}'
+EOF
+fi
+
+rel_yaml="${path}.yaml"
+target="${STORE}/${rel_yaml}"
+if [[ "$FORCE" -eq 0 && -f "$target" ]]; then
+  cat >/dev/null
+  printf 'SKIPPED\n'
+  exit 0
+fi
+
+mkdir -p "$(dirname "$target")"
+tmp="$(mktemp "${target}.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+jq -Rs "$IMPORT_JQ_FILTER" \
+  | (cd "$STORE" && "$REAL_SOPS" encrypt --filename-override "$rel_yaml" --input-type json --output-type yaml /dev/stdin) \
+  > "$tmp"
+
+mv -f "$tmp" "$target"
+trap - EXIT INT TERM
+printf 'MIGRATED\n'

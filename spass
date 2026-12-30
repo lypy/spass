@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+STORE="${SOPS_STORE_DIR:-/var/lib/spass/store}"
+SOPS_CMD="${SPASS_SOPS_BIN:-/usr/local/libexec/lypy-spass-sops}"
+GENERATED_LENGTH="${PASSWORD_STORE_GENERATED_LENGTH:-25}"
+CHAR_SET="${PASSWORD_STORE_CHARACTER_SET:-[:punct:][:alnum:]}"
+CHAR_SET_NO_SYMBOLS="${PASSWORD_STORE_CHARACTER_SET_NO_SYMBOLS:-[:alnum:]}"
+
+if [[ -d /dev/shm && -w /dev/shm && -x /dev/shm ]]; then
+  SECURE_TMPDIR="/dev/shm"
+else
+  SECURE_TMPDIR="${TMPDIR:-/tmp}"
+fi
+
+CLEANUP_PATHS=()
+cleanup() {
+  local p
+  for p in ${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}; do
+    [[ -n "$p" ]] && rm -rf "$p"
+  done
+}
+trap cleanup EXIT INT TERM
+
+# Parses multiline input (line 1 = password, key: value metadata, otpauth://, notes) into JSON
+readonly ENTRY_JQ_FILTER='
+  sub("\r?\n$"; "")
+  | split("\n")
+  | map(sub("\r$"; ""))
+  | { password: (.[0] // ""), username: "", url: "" } as $init
+  | (.[1:] // [])
+  | reduce .[] as $line (
+      { doc: $init, notes: [] };
+      if ($line | startswith("otpauth://")) and ((.doc | has("otpauth")) | not) then
+        .doc.otpauth = $line
+      elif ($line | test("^[A-Za-z][A-Za-z0-9_-]{0,31}:[ \t]+.+$")) then
+        ($line | capture("^(?<k>[A-Za-z][A-Za-z0-9_-]{0,31}):[ \t]+(?<v>.+)$")) as $m
+        | ($m.k | ascii_downcase | if . == "login" or . == "user" then "username" else . end) as $key
+        | if ($key == "password" or $key == "sops" or $key == "notes" or $key == "note") then
+            .notes += [$line]
+          elif ($key == "username" or $key == "url") and (.doc[$key] == "") then
+            .doc[$key] = $m.v
+          elif ((.doc | has($key)) | not) then
+            .doc[$key] = $m.v
+          else
+            .notes += [$line]
+          end
+      else
+        .notes += [$line]
+      end
+    )
+  | (.notes | join("\n") | sub("^\n+"; "") | sub("\n+$"; "")) as $clean_notes
+  | if ($clean_notes | length) > 0 then .doc + { notes: $clean_notes } else .doc end
+'
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+check_sneaky_path() {
+  local p="$1"
+  if [[ -z "$p" || "$p" == /* || "$p" == .. || "$p" == ../* || "$p" == */../* || "$p" == */.. || "$p" == .* || "$p" == */.* ]]; then
+    die "invalid store path: $p"
+  fi
+}
+
+normalise_entry() {
+  local p="${1%/}"
+  p="${p%.yaml}"
+  check_sneaky_path "$p"
+  printf '%s' "$p"
+}
+
+resolve_default_age_recipient() {
+  if [[ -n "${SPASS_DEFAULT_AGE_RECIPIENT:-}" ]]; then
+    printf '%s' "$SPASS_DEFAULT_AGE_RECIPIENT"
+    return 0
+  fi
+  local recipient_file="${SPASS_AGE_RECIPIENT_FILE:-/etc/spass/expected-age-pubkey}"
+  if [[ -f "$recipient_file" ]]; then
+    local line=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      if [[ -n "$line" ]]; then
+        printf '%s' "$line"
+        return 0
+      fi
+    done < "$recipient_file"
+  fi
+  return 0
+}
+
+ensure_git_identity() {
+  if ! git -C "$STORE" config user.name >/dev/null 2>&1; then
+    git -C "$STORE" config user.name "${SPASS_GIT_NAME:-spass}"
+  fi
+  if ! git -C "$STORE" config user.email >/dev/null 2>&1; then
+    git -C "$STORE" config user.email "${SPASS_GIT_EMAIL:-spass@localhost}"
+  fi
+}
+
+git_commit_paths() {
+  local msg="$1"
+  shift
+  [[ -d "${STORE}/.git" ]] || return 0
+  ensure_git_identity
+  git -C "$STORE" add -A -- "$@"
+  git -C "$STORE" diff --cached --quiet && return 0
+  git -C "$STORE" commit -q -m "$msg"
+}
+
+prune_empty_dirs() {
+  [[ -d "$STORE" ]] || return 0
+  find "$STORE" -mindepth 1 -type d -empty -not -path "${STORE}/.git*" -delete 2>/dev/null || true
+}
+
+sops_encrypt_stdin() {
+  local rel_target="$1"
+  (cd "$STORE" && "$SOPS_CMD" encrypt --filename-override "$rel_target" --input-type json --output-type yaml /dev/stdin)
+}
+
+print_tree() {
+  local dir="$1"
+  local header="$2"
+  [[ -d "$STORE" ]] || die "password store does not exist. Run \"spass init\"."
+  [[ -d "$dir" ]] || die "${header} is not in the password store."
+  printf '%s\n' "$header"
+  tree -N -C -l --noreport "$dir" | tail -n +2 | sed -E 's/\.yaml(\x1B\[[0-9;]*m)?( ->|$)/\1\2/g'
+}
+
+cmd_usage() {
+  cat <<'EOF'
+Usage:
+  spass init [age-recipient...]
+  spass [ls] [subfolder]
+  spass find pass-names...
+  spass [show] [-f field | --field field] [pass-name]
+  spass insert [-e | --echo] [-m | --multiline] [-f | --force] pass-name
+  spass edit pass-name
+  spass generate [-n | --no-symbols] [-i | --in-place | -f | --force] pass-name [pass-length]
+  spass rm [-r | --recursive] [-f | --force] pass-name
+  spass mv [-f | --force] old-path new-path
+  spass cp [-f | --force] old-path new-path
+  spass grep [-k | --keys-only] [GREP_OPTIONS] search-string
+  spass git git-command-args...
+  spass help
+EOF
+}
+
+cmd_init() {
+  local recipients=""
+  if [[ $# -eq 0 ]]; then
+    recipients="$(resolve_default_age_recipient)"
+    [[ -n "$recipients" ]] || die "Usage: spass init <age-recipient...>"
+  else
+    local IFS=,
+    recipients="$*"
+    unset IFS
+  fi
+
+  mkdir -p "$STORE"
+  cat > "${STORE}/.sops.yaml" <<EOF
+creation_rules:
+  - path_regex: '\.yaml$'
+    age: '${recipients}'
+EOF
+  printf 'SOPS store initialised for %s\n' "$recipients"
+
+  local f rel
+  while IFS= read -r -d '' f; do
+    rel="${f#"$STORE"/}"
+    (cd "$STORE" && "$SOPS_CMD" updatekeys -y "$rel") >/dev/null
+  done < <(find "$STORE" -path "${STORE}/.*" -prune -o -type f -name '*.yaml' -print0 | sort -z)
+
+  git_commit_paths "Set age recipients to ${recipients}." "."
+}
+
+cmd_show() {
+  local field="" field_explicit=0
+  local -a positional=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--field)
+        [[ $# -ge 2 ]] || die "--field requires a key name."
+        field="$2"
+        field_explicit=1
+        shift 2
+        ;;
+      --field=*)
+        field="${1#*=}"
+        field_explicit=1
+        shift
+        ;;
+      --)
+        shift
+        positional+=("$@")
+        break
+        ;;
+      -*)
+        die "unknown option for show: $1"
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  local raw_path="${positional[0]:-}"
+  if [[ -z "$raw_path" ]]; then
+    [[ "$field_explicit" -eq 0 ]] || die "specify an entry name."
+    print_tree "$STORE" "Password Store"
+    return 0
+  fi
+
+  local path
+  path="$(normalise_entry "$raw_path")"
+  local target="${STORE}/${path}.yaml"
+
+  if [[ -f "$target" ]]; then
+    if [[ "$field_explicit" -eq 1 ]]; then
+      [[ -n "$field" ]] || field="password"
+      local val_b64=""
+      if ! val_b64="$("$SOPS_CMD" decrypt --output-type json "$target" \
+        | jq -ej --arg k "$field" 'if (has($k) and (.[$k] != null)) then (.[$k] | tostring | @base64) else empty end')"; then
+        die "field \"${field}\" not found in ${path}."
+      fi
+      printf '%s' "$val_b64" | base64 -d
+      printf '\n'
+    else
+      "$SOPS_CMD" decrypt "$target"
+    fi
+  elif [[ -d "${STORE}/${path}" ]]; then
+    [[ "$field_explicit" -eq 0 ]] || die "${path} is a directory, not an entry."
+    print_tree "${STORE}/${path}" "$path"
+  else
+    die "${path} is not in the password store."
+  fi
+}
+
+cmd_find() {
+  [[ $# -ge 1 ]] || die "Usage: spass find pass-names..."
+  printf 'Search Terms: %s\n' "$*"
+  local terms="*$(printf '%s*|*' "$@")"
+  tree -N -C -l --noreport -P "${terms%|*}" --prune --matchdirs --ignore-case "$STORE" \
+    | tail -n +2 \
+    | sed -E 's/\.yaml(\x1B\[[0-9;]*m)?( ->|$)/\1\2/g'
+}
+
+cmd_insert() {
+  local multiline=0 noecho=1 force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -m|--multiline) multiline=1; shift ;;
+      -e|--echo) noecho=0; shift ;;
+      -f|--force) force=1; shift ;;
+      --) shift; break ;;
+      -*) die "unknown option for insert: $1" ;;
+      *) break ;;
+    esac
+  done
+
+  [[ $# -eq 1 ]] || die "Usage: spass insert [-e] [-m] [-f] pass-name"
+  [[ "$multiline" -eq 1 && "$noecho" -eq 0 ]] && die "cannot combine --multiline and --echo."
+
+  local path
+  path="$(normalise_entry "$1")"
+  local rel_target="${path}.yaml"
+  local target="${STORE}/${rel_target}"
+
+  if [[ "$force" -eq 0 && -e "$target" ]]; then
+    read -r -p "An entry already exists for ${path}. Overwrite it? [y/N] " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || exit 1
+  fi
+
+  mkdir -p "$(dirname "$target")"
+  local tmp
+  tmp="$(mktemp "${target}.XXXXXX")"
+  CLEANUP_PATHS+=("$tmp")
+
+  if [[ "$multiline" -eq 1 ]]; then
+    if [[ -t 0 ]]; then
+      printf 'Enter contents of %s and press Ctrl+D when finished:\n\n' "$path"
+    fi
+    jq -Rs "$ENTRY_JQ_FILTER" | sops_encrypt_stdin "$rel_target" > "$tmp"
+  elif [[ "$noecho" -eq 0 || ! -t 0 ]]; then
+    local pw=""
+    [[ -t 0 ]] && printf 'Enter password for %s: ' "$path"
+    IFS= read -r pw || true
+    printf '%s' "$pw" | jq -Rs '{password: ., username: "", url: ""}' | sops_encrypt_stdin "$rel_target" > "$tmp"
+  else
+    local pw1="" pw2=""
+    IFS= read -r -s -p "Enter password for ${path}: " pw1
+    printf '\n'
+    IFS= read -r -s -p "Retype password for ${path}: " pw2
+    printf '\n'
+    [[ "$pw1" == "$pw2" ]] || die "the entered passwords do not match."
+    printf '%s' "$pw1" | jq -Rs '{password: ., username: "", url: ""}' | sops_encrypt_stdin "$rel_target" > "$tmp"
+  fi
+
+  mv -f "$tmp" "$target"
+  git_commit_paths "Add given password for ${path} to store." "$rel_target"
+}
+
+cmd_edit() {
+  [[ $# -eq 1 ]] || die "Usage: spass edit pass-name"
+  local path
+  path="$(normalise_entry "$1")"
+  local rel_target="${path}.yaml"
+  local target="${STORE}/${rel_target}"
+  mkdir -p "$(dirname "$target")"
+
+  local rc=0
+  if [[ -f "$target" ]]; then
+    TMPDIR="$SECURE_TMPDIR" "$SOPS_CMD" edit "$target" || rc=$?
+    if [[ "$rc" -eq 200 ]]; then
+      printf 'Entry %s unchanged.\n' "$path"
+      return 0
+    elif [[ "$rc" -ne 0 ]]; then
+      exit "$rc"
+    fi
+    git_commit_paths "Edit password for ${path} using ${EDITOR:-vi}." "$rel_target"
+  else
+    local tmp_dir
+    tmp_dir="$(mktemp -d "${STORE}/.tmp.XXXXXX")"
+    CLEANUP_PATHS+=("$tmp_dir")
+    local tmp_file="${tmp_dir}/$(basename "$target")"
+
+    jq -n '{password: "", username: "", url: ""}' | sops_encrypt_stdin "$rel_target" > "$tmp_file"
+
+    TMPDIR="$SECURE_TMPDIR" "$SOPS_CMD" edit "$tmp_file" || rc=$?
+    if [[ "$rc" -eq 200 ]]; then
+      printf 'New password for %s not saved.\n' "$path"
+      return 0
+    elif [[ "$rc" -ne 0 ]]; then
+      exit "$rc"
+    fi
+
+    mv -f "$tmp_file" "$target"
+    git_commit_paths "Add password for ${path} using ${EDITOR:-vi}." "$rel_target"
+  fi
+}
+
+cmd_generate() {
+  local no_symbols=0 force=0 inplace=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n|--no-symbols) no_symbols=1; shift ;;
+      -f|--force) force=1; shift ;;
+      -i|--in-place) inplace=1; shift ;;
+      --) shift; break ;;
+      -*) die "unknown option for generate: $1" ;;
+      *) break ;;
+    esac
+  done
+
+  [[ $# -eq 1 || $# -eq 2 ]] || die "Usage: spass generate [-n] [-i | -f] pass-name [pass-length]"
+  [[ "$inplace" -eq 1 && "$force" -eq 1 ]] && die "cannot combine --in-place and --force."
+
+  local path
+  path="$(normalise_entry "$1")"
+  local length="${2:-$GENERATED_LENGTH}"
+  [[ "$length" =~ ^[0-9]+$ && "$length" -gt 0 ]] || die "pass-length \"${length}\" must be a positive integer."
+
+  local chars="$CHAR_SET"
+  [[ "$no_symbols" -eq 1 ]] && chars="$CHAR_SET_NO_SYMBOLS"
+
+  local rel_target="${path}.yaml"
+  local target="${STORE}/${rel_target}"
+  mkdir -p "$(dirname "$target")"
+
+  if [[ "$inplace" -eq 0 && "$force" -eq 0 && -e "$target" ]]; then
+    read -r -p "An entry already exists for ${path}. Overwrite it? [y/N] " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || exit 1
+  fi
+
+  local pw=""
+  IFS= read -r -n "$length" pw < <(LC_ALL=C tr -dc "$chars" < /dev/urandom) || true
+  [[ "${#pw}" -eq "$length" ]] || die "could not generate ${length} characters from /dev/urandom."
+
+  local tmp
+  tmp="$(mktemp "${target}.XXXXXX")"
+  CLEANUP_PATHS+=("$tmp")
+
+  local verb="Add"
+  if [[ "$inplace" -eq 0 || ! -f "$target" ]]; then
+    printf '%s' "$pw" \
+      | jq -Rs '{password: ., username: "", url: ""}' \
+      | sops_encrypt_stdin "$rel_target" \
+      > "$tmp"
+  else
+    verb="Replace"
+    { "$SOPS_CMD" decrypt --output-type json "$target" && printf '%s' "$pw" | jq -Rs '{password: .}'; } \
+      | jq -se 'if length == 2 then .[0] + .[1] else empty end' \
+      | sops_encrypt_stdin "$rel_target" \
+      > "$tmp"
+  fi
+
+  mv -f "$tmp" "$target"
+  git_commit_paths "${verb} generated password for ${path}." "$rel_target"
+  printf 'The generated password for %s is:\n%s\n' "$path" "$pw"
+}
+
+cmd_rm() {
+  local recursive=0 force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -r|--recursive) recursive=1; shift ;;
+      -f|--force) force=1; shift ;;
+      --) shift; break ;;
+      -*) die "unknown option for rm: $1" ;;
+      *) break ;;
+    esac
+  done
+
+  [[ $# -eq 1 ]] || die "Usage: spass rm [-r] [-f] pass-name"
+  local path
+  path="$(normalise_entry "$1")"
+  local rel_target="" target=""
+
+  if [[ -f "${STORE}/${path}.yaml" && ( "$recursive" -eq 0 || ! -d "${STORE}/${path}" ) ]]; then
+    rel_target="${path}.yaml"
+    target="${STORE}/${rel_target}"
+  elif [[ -d "${STORE}/${path}" ]]; then
+    [[ "$recursive" -eq 1 ]] || die "${path} is a directory (pass -r to remove)."
+    rel_target="$path"
+    target="${STORE}/${rel_target}"
+  else
+    die "${path} is not in the password store."
+  fi
+
+  if [[ "$force" -eq 0 ]]; then
+    read -r -p "Are you sure you would like to delete ${path}? [y/N] " ans
+    [[ "$ans" =~ ^[Yy]$ ]] || exit 1
+  fi
+
+  rm -rf "$target"
+  prune_empty_dirs
+  git_commit_paths "Remove ${path} from store." "$rel_target"
+}
+
+cmd_copy_move() {
+  local mode="$1"
+  shift
+  local force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--force) force=1; shift ;;
+      --) shift; break ;;
+      -*) die "unknown option for ${mode}: $1" ;;
+      *) break ;;
+    esac
+  done
+
+  [[ $# -eq 2 ]] || die "Usage: spass ${mode} [-f] old-path new-path"
+  local src_arg="$1" dst_arg="$2"
+  local dst_is_dir_hint=0
+  [[ "$dst_arg" == */ ]] && dst_is_dir_hint=1
+
+  local src dst
+  src="$(normalise_entry "$src_arg")"
+  dst="$(normalise_entry "$dst_arg")"
+
+  if [[ -f "${STORE}/${src}.yaml" ]]; then
+    local src_rel="${src}.yaml"
+    local dst_rel="${dst}.yaml"
+    if [[ "$dst_is_dir_hint" -eq 1 || -d "${STORE}/${dst}" ]]; then
+      dst_rel="${dst}/$(basename "$src").yaml"
+    fi
+    local dst_full="${STORE}/${dst_rel}"
+
+    if [[ "$force" -eq 0 && -e "$dst_full" ]]; then
+      read -r -p "${dst_rel%.yaml} already exists. Overwrite? [y/N] " ans
+      [[ "$ans" =~ ^[Yy]$ ]] || exit 1
+    fi
+
+    mkdir -p "$(dirname "$dst_full")"
+    if [[ "$mode" == "mv" ]]; then
+      mv -f "${STORE}/${src_rel}" "$dst_full"
+      prune_empty_dirs
+      (cd "$STORE" && "$SOPS_CMD" updatekeys -y "$dst_rel") >/dev/null
+      git_commit_paths "Rename ${src} to ${dst_rel%.yaml}." "$src_rel" "$dst_rel"
+    else
+      cp -f "${STORE}/${src_rel}" "$dst_full"
+      (cd "$STORE" && "$SOPS_CMD" updatekeys -y "$dst_rel") >/dev/null
+      git_commit_paths "Copy ${src} to ${dst_rel%.yaml}." "$dst_rel"
+    fi
+  elif [[ -d "${STORE}/${src}" ]]; then
+    local dst_dir="$dst"
+    if [[ "$dst_is_dir_hint" -eq 1 || -d "${STORE}/${dst}" ]]; then
+      dst_dir="${dst}/$(basename "$src")"
+    fi
+    local dst_full="${STORE}/${dst_dir}"
+    if [[ "$force" -eq 0 && -e "$dst_full" ]]; then
+      read -r -p "${dst_dir} already exists. Overwrite? [y/N] " ans
+      [[ "$ans" =~ ^[Yy]$ ]] || exit 1
+    fi
+    mkdir -p "$(dirname "$dst_full")"
+    if [[ "$mode" == "mv" ]]; then
+      rm -rf "$dst_full"
+      mv "${STORE}/${src}" "$dst_full"
+      prune_empty_dirs
+    else
+      rm -rf "$dst_full"
+      cp -R "${STORE}/${src}" "$dst_full"
+    fi
+    local f rel
+    while IFS= read -r -d '' f; do
+      rel="${f#"$STORE"/}"
+      (cd "$STORE" && "$SOPS_CMD" updatekeys -y "$rel") >/dev/null
+    done < <(find "$dst_full" -type f -name '*.yaml' -print0 | sort -z)
+    if [[ "$mode" == "mv" ]]; then
+      git_commit_paths "Rename ${src} to ${dst_dir}." "$src" "$dst_dir"
+    else
+      git_commit_paths "Copy ${src} to ${dst_dir}." "$dst_dir"
+    fi
+  else
+    die "${src} is not in the password store."
+  fi
+}
+
+cmd_grep() {
+  local keys_only=0
+  if [[ "${1:-}" == "-k" || "${1:-}" == "--keys-only" ]]; then
+    keys_only=1
+    shift
+  fi
+  [[ $# -ge 1 ]] || die "Usage: spass grep [-k | --keys-only] [GREP_OPTIONS] search-string"
+
+  local f rel out
+  while IFS= read -r -d '' f; do
+    rel="${f#"$STORE"/}"
+    rel="${rel%.yaml}"
+    if [[ "$keys_only" -eq 1 ]]; then
+      out="$({ printf 'entry: %s\n' "$rel"; awk '/^sops:$/ { exit } { sub(/: ENC\[AES256_GCM,.*/, ":"); print }' "$f"; } \
+        | grep --color=always "$@")" || continue
+    else
+      out="$("$SOPS_CMD" decrypt "$f" | grep --color=always "$@")" || continue
+    fi
+    printf '\e[94m%s\e[1m:\e[0m\n%s\n' "$rel" "$out"
+  done < <(find "$STORE" -path "${STORE}/.*" -prune -o -type f -name '*.yaml' -print0 | sort -z)
+}
+
+cmd_git() {
+  if [[ "${1:-}" == "init" ]]; then
+    shift
+    mkdir -p "$STORE"
+    git -C "$STORE" init "$@"
+    printf '*.yaml diff=sopsdiffer\n' > "${STORE}/.gitattributes"
+    git -C "$STORE" config diff.sopsdiffer.textconv "${SOPS_CMD} decrypt"
+    ensure_git_identity
+    git_commit_paths "Configure Git repository for SOPS file diffing." "."
+  else
+    [[ -d "${STORE}/.git" ]] || die "the password store is not a Git repository. Try \"spass git init\"."
+    git -C "$STORE" "$@"
+  fi
+}
+
+cmd="${1:-show}"
+case "$cmd" in
+  init) shift; cmd_init "$@" ;;
+  ls|list) shift; cmd_show "$@" ;;
+  find|search) shift; cmd_find "$@" ;;
+  show) shift; cmd_show "$@" ;;
+  insert|add) shift; cmd_insert "$@" ;;
+  edit) shift; cmd_edit "$@" ;;
+  generate) shift; cmd_generate "$@" ;;
+  rm|remove|delete) shift; cmd_rm "$@" ;;
+  mv|rename) shift; cmd_copy_move mv "$@" ;;
+  cp|copy) shift; cmd_copy_move cp "$@" ;;
+  grep) shift; cmd_grep "$@" ;;
+  git) shift; cmd_git "$@" ;;
+  help|-h|--help) cmd_usage ;;
+  *) cmd_show "$@" ;;
+esac

@@ -1,0 +1,159 @@
+# bash completion for spass
+
+_spass_store_dir() {
+  local dir="${SOPS_STORE_DIR:-/var/lib/spass/store}"
+  printf '%s' "${dir%/}"
+}
+
+_spass_complete_entries() {
+  local dirs_only="${1:-0}"
+  local prefix
+  prefix="$(_spass_store_dir)/"
+  [[ -d "$prefix" ]] || return 0
+
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local item base
+  local -a matches=()
+  local all_dirs=1
+
+  while IFS= read -r item; do
+    base="${item##*/}"
+    [[ "$base" == .* ]] && continue
+    if [[ -d "$item" ]]; then
+      matches+=( "${item#"$prefix"}/" )
+    elif [[ "$dirs_only" -eq 0 && "$item" == *.yaml ]]; then
+      local entry="${item#"$prefix"}"
+      matches+=( "${entry%.yaml}" )
+      all_dirs=0
+    fi
+  done < <(compgen -f -- "${prefix}${cur}")
+
+  if [[ ${#matches[@]} -gt 0 && "$all_dirs" -eq 1 ]]; then
+    compopt -o nospace 2>/dev/null || true
+  fi
+
+  COMPREPLY+=( "${matches[@]}" )
+}
+
+_spass_complete_fields() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local store
+  store="$(_spass_store_dir)"
+
+  local word candidate=""
+  local i
+  for (( i = 1; i < ${#COMP_WORDS[@]}; i++ )); do
+    [[ "$i" -eq "$COMP_CWORD" ]] && continue
+    word="${COMP_WORDS[i]}"
+    [[ "$word" == "show" || "$word" == -* ]] && continue
+    if [[ "${COMP_WORDS[i-1]}" == "-f" || "${COMP_WORDS[i-1]}" == "--field" ]]; then
+      continue
+    fi
+    if [[ -f "${store}/${word%.yaml}.yaml" ]]; then
+      candidate="${store}/${word%.yaml}.yaml"
+      break
+    fi
+  done
+
+  local keys="password username url otpauth notes"
+  if [[ -n "$candidate" ]]; then
+    keys="$(awk -F: '/^[A-Za-z0-9_-]+:/ && $1 != "sops" { print $1 }' "$candidate")"
+  fi
+
+  local IFS=$' \t\n'
+  COMPREPLY+=( $(compgen -W "$keys" -- "$cur") )
+}
+
+_spass() {
+  COMPREPLY=()
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local commands="init ls list find search show insert add edit generate rm remove delete mv rename cp copy grep git help"
+
+  if [[ "$COMP_CWORD" -eq 1 ]]; then
+    local IFS=$' \t\n'
+    COMPREPLY+=( $(compgen -W "${commands} -f --field -h --help" -- "$cur") )
+    _spass_complete_entries 0
+    return 0
+  fi
+
+  local subcmd="${COMP_WORDS[1]}"
+  case "$subcmd" in
+    init)
+      ;;
+    ls|list)
+      _spass_complete_entries 1
+      ;;
+    show|-f|--field)
+      if [[ "$prev" == "-f" || "$prev" == "--field" ]]; then
+        _spass_complete_fields
+      elif [[ "$cur" == --field=* ]]; then
+        local opt_prefix="${cur%%=*}="
+        COMP_WORDS[COMP_CWORD]="${cur#*=}"
+        _spass_complete_fields
+        local idx
+        for idx in "${!COMPREPLY[@]}"; do
+          COMPREPLY[idx]="${opt_prefix}${COMPREPLY[idx]}"
+        done
+      elif [[ "$cur" == -* ]]; then
+        COMPREPLY+=( $(compgen -W "-f --field --field=" -- "$cur") )
+      else
+        _spass_complete_entries 0
+      fi
+      ;;
+    insert|add)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY+=( $(compgen -W "-e --echo -m --multiline -f --force" -- "$cur") )
+      else
+        _spass_complete_entries 0
+      fi
+      ;;
+    edit)
+      _spass_complete_entries 0
+      ;;
+    generate)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY+=( $(compgen -W "-n --no-symbols -i --in-place -f --force" -- "$cur") )
+      else
+        _spass_complete_entries 0
+      fi
+      ;;
+    rm|remove|delete)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY+=( $(compgen -W "-r --recursive -f --force" -- "$cur") )
+      else
+        _spass_complete_entries 0
+      fi
+      ;;
+    mv|rename|cp|copy)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY+=( $(compgen -W "-f --force" -- "$cur") )
+      else
+        _spass_complete_entries 0
+      fi
+      ;;
+    grep)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY+=( $(compgen -W "-k --keys-only -i --ignore-case -E -F -w" -- "$cur") )
+      fi
+      ;;
+    git)
+      if [[ "$COMP_CWORD" -eq 2 ]]; then
+        COMPREPLY+=( $(compgen -W "init status log diff add commit push pull fetch remote branch checkout" -- "$cur") )
+      fi
+      ;;
+    find|search|help)
+      ;;
+    *)
+      if [[ "$prev" == "-f" || "$prev" == "--field" ]]; then
+        _spass_complete_fields
+      elif [[ "$cur" == -* ]]; then
+        COMPREPLY+=( $(compgen -W "-f --field" -- "$cur") )
+      else
+        _spass_complete_entries 0
+      fi
+      ;;
+  esac
+}
+
+complete -F _spass spass

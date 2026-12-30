@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+import os
+import selectors
+import signal
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+SSHD_RUN_DIR = "/run/sshd"
+DATA_DIR = "/var/lib/spass"
+STORE_DIR = "/var/lib/spass/store"
+HOST_KEY = "/var/lib/spass/ssh_host_ed25519_key"
+STORE_UID = int(os.environ.get("SPASS_STORE_UID", "1000"))
+STORE_GID = int(os.environ.get("SPASS_STORE_GID", "1000"))
+IDLE_TIMEOUT = 60.0
+POST_SERVE_GRACE = 15.0
+
+
+def read_default_age_recipient():
+    for var in ("SPASS_DEFAULT_AGE_RECIPIENT", "SPASS_EXPECTED_AGE_PUBKEY"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    age_file = Path(os.environ.get("SPASS_AGE_RECIPIENT_FILE", "/etc/spass/expected-age-pubkey"))
+    if age_file.is_file():
+        for line in age_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
+def prepare_state():
+    os.makedirs(SSHD_RUN_DIR, mode=0o755, exist_ok=True)
+    os.chmod(SSHD_RUN_DIR, 0o755)
+    os.makedirs(DATA_DIR, mode=0o755, exist_ok=True)
+    os.chmod(DATA_DIR, 0o755)
+    os.makedirs(STORE_DIR, mode=0o700, exist_ok=True)
+    os.chmod(STORE_DIR, 0o700)
+    if os.geteuid() == 0:
+        os.chown(STORE_DIR, STORE_UID, STORE_GID)
+
+    if not os.path.exists(HOST_KEY):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", HOST_KEY], check=True)
+    os.chmod(HOST_KEY, 0o600)
+
+    default_recipient = read_default_age_recipient()
+    sops_yaml = Path(STORE_DIR) / ".sops.yaml"
+    if default_recipient and not sops_yaml.exists():
+        sops_yaml.write_text(
+            f"creation_rules:\n  - path_regex: '\\.yaml$'\n    age: '{default_recipient}'\n",
+            encoding="utf-8",
+        )
+        os.chmod(sops_yaml, 0o600)
+        if os.geteuid() == 0:
+            os.chown(sops_yaml, STORE_UID, STORE_GID)
+
+
+def main():
+    prepare_state()
+
+    stop = False
+
+    def handle_sig(signum, frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    srv.bind(("::", 22))
+    srv.listen(16)
+    srv.setblocking(False)
+
+    sel = selectors.DefaultSelector()
+    sel.register(srv, selectors.EVENT_READ)
+
+    procs = []
+    served = False
+    idle_since = time.monotonic()
+
+    try:
+        while not stop:
+            procs = [proc for proc in procs if proc.poll() is None]
+            if not procs:
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                timeout = POST_SERVE_GRACE if served else IDLE_TIMEOUT
+                remaining = timeout - (time.monotonic() - idle_since)
+                if remaining <= 0:
+                    break
+                wait = min(0.5, remaining)
+            else:
+                idle_since = None
+                wait = 0.5
+
+            events = sel.select(timeout=wait)
+            for key, _ in events:
+                if key.fileobj is srv:
+                    while True:
+                        try:
+                            conn, _ = srv.accept()
+                        except BlockingIOError:
+                            break
+                        try:
+                            sshd_cmd = ["/usr/sbin/sshd", "-i", "-e", "-f", "/etc/ssh/sshd_config"]
+                            cert_path = f"{HOST_KEY}-cert.pub"
+                            if os.path.isfile(cert_path):
+                                sshd_cmd.extend(["-o", f"HostCertificate={cert_path}"])
+                            proc = subprocess.Popen(
+                                sshd_cmd,
+                                stdin=conn.fileno(),
+                                stdout=conn.fileno(),
+                                close_fds=True,
+                            )
+                            procs.append(proc)
+                            served = True
+                            idle_since = None
+                        finally:
+                            conn.close()
+    finally:
+        sel.close()
+        srv.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

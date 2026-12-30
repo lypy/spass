@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, os.environ.get("SPASS_SEED_MODULE_DIR", "/usr/local/libexec"))
+import lypy_emacs_seed
+
+def read_expected_fp():
+    fp_file = Path(os.environ.get("SPASS_SEED_FP_FILE", "/etc/spass/seed-key-fp"))
+    if fp_file.is_file():
+        for line in fp_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped
+    return os.environ.get("SPASS_SEED_FP", "").strip()
+
+
+def read_expected_age_pubkey():
+    if "SPASS_EXPECTED_AGE_PUBKEY" in os.environ:
+        return os.environ["SPASS_EXPECTED_AGE_PUBKEY"].strip()
+    age_file = Path(os.environ.get("SPASS_EXPECTED_AGE_PUBKEY_FILE", "/etc/spass/expected-age-pubkey"))
+    if age_file.is_file():
+        for line in age_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
+def read_seed_domain():
+    val = os.environ.get("SPASS_SEED_DOMAIN", "").strip()
+    if val:
+        return val
+    domain_file = Path(os.environ.get("SPASS_SEED_DOMAIN_FILE", "/etc/spass/seed-domain"))
+    if domain_file.is_file():
+        for line in domain_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped
+    return "spass"
+
+
+def pick_ram_dir():
+    shm = "/dev/shm"
+    if os.path.isdir(shm) and os.access(shm, os.W_OK | os.X_OK):
+        return shm
+    return tempfile.gettempdir()
+
+
+def main():
+    fp = read_expected_fp()
+    seed_domain = read_seed_domain()
+    try:
+        armored = lypy_emacs_seed.sign_from_agent(expected_fp=fp or None, pod_name=seed_domain)
+        parsed = lypy_emacs_seed.parse_sshsig(
+            armored,
+            expected_namespace=lypy_emacs_seed.DEFAULT_NAMESPACE,
+            expected_fp=fp or None,
+        )
+        derived = lypy_emacs_seed.derive_pod_secrets(parsed["raw_sig"], pod_name=seed_domain)
+    except Exception as exc:
+        print(
+            f"Error: SSH agent forwarding with the pinned seed key is required to unlock spass (reconnect with SSH agent forwarding enabled (ssh -A)): {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    expected_age = read_expected_age_pubkey()
+    got_age = derived["age_public_key"]
+    if expected_age and got_age != expected_age:
+        print(
+            f"Error: derived age public key mismatch (got {got_age}, "
+            f"expected {expected_age}); refusing to run sops",
+            file=sys.stderr,
+        )
+        return 1
+
+    ram_dir = pick_ram_dir()
+    fd, tmp_path = tempfile.mkstemp(prefix=".spass-age-", dir=ram_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(derived["age_secret_key"] + "\n")
+            fh.flush()
+        env = os.environ.copy()
+        env["SOPS_AGE_KEY_FILE"] = tmp_path
+        env.pop("SOPS_KEYSERVICE", None)
+        env.pop("SOPS_AGE_KEY", None)
+        real_sops = os.environ.get("SPASS_REAL_SOPS", "/usr/bin/sops")
+        res = subprocess.run([real_sops, *sys.argv[1:]], env=env, check=False)
+        return res.returncode
+    finally:
+        tmp_p = Path(tmp_path)
+        try:
+            if tmp_p.exists():
+                size = tmp_p.stat().st_size
+                with tmp_p.open("r+b") as fh:
+                    fh.write(b"\x00" * max(size, 64))
+                    fh.flush()
+        finally:
+            tmp_p.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
